@@ -15,3 +15,5 @@ node_modules
 .turbo
 **/.turbo
 **/*.tsbuildinfo
+.env
+.env.*
