@@ -107,7 +107,9 @@ function humanizeValidationMessage(field: string, type: unknown, msg: unknown): 
 /** Lightly reword a string-shaped validation detail into plain language. */
 function humanizeStringDetail(detail: string): string {
   let text = detail.replace(/^invalid benchmark definition:\s*/i, 'The benchmark definition is invalid: ');
-  text = text.replace(/valueerror,\s*/gi, '');
+  // Pydantic prefixes the validator's own message with "Value error, ". Drop
+  // that label wherever it appears in a multi-field detail, keeping the message.
+  text = text.replace(/\bvalue error,\s*/gi, '');
   text = text.replace(/cases\.(\d+)\.(\w+)/g, (_match, index: string, field: string) => {
     const caseNumber = Number(index) + 1;
     const label = field === 'prompt' ? 'question' : field === 'expected' ? 'expected answer' : field;
