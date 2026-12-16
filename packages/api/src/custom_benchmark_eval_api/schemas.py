@@ -66,6 +66,30 @@ class BenchmarkDefinition(BaseModel):
     definition: dict[str, Any] = Field(default_factory=dict)
 
 
+class BenchmarkCreate(BenchmarkDefinition):
+    """Request body for creating a benchmark.
+
+    The name is the benchmark's identity: runs are submitted by name and the
+    leaderboard labels results with it, so a blank name is unusable — it
+    produces an unreadable leaderboard row and an ambiguous ``/runs`` lookup.
+    The UI already requires a name; this makes the API reject what the UI
+    rejects, so the boundary is authoritative for every client.
+
+    This constraint deliberately lives on the *request* model only. Rows that
+    were persisted before the rule existed must stay readable and runnable, so
+    the response model (:class:`BenchmarkDefinition`) remains permissive.
+    """
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name_not_blank(cls, value: object) -> object:
+        # ``mode="before"`` so "" and "   " produce one message, not pydantic's
+        # "String should have at least 1 character" for the empty case only.
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("must not be empty or only spaces")
+        return value
+
+
 class EvalRunRequest(BaseModel):
     """Request to submit an eval run against an on-cluster model."""
 

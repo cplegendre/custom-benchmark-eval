@@ -7,7 +7,7 @@ from sqlalchemy import select
 from custom_benchmark_eval_api.benchmark_spec import validate_definition
 from custom_benchmark_eval_api.db_session import SessionDep
 from custom_benchmark_eval_api.errors import InvalidBenchmarkDefinition
-from custom_benchmark_eval_api.schemas import BenchmarkDefinition
+from custom_benchmark_eval_api.schemas import BenchmarkCreate, BenchmarkDefinition
 
 router = APIRouter(prefix="/benchmarks", tags=["benchmarks"])
 
@@ -23,10 +23,11 @@ async def list_benchmarks(session: SessionDep) -> list[BenchmarkDefinition]:
 
 
 @router.post("", response_model=BenchmarkDefinition, status_code=status.HTTP_201_CREATED)
-async def create_benchmark(benchmark: BenchmarkDefinition, session: SessionDep) -> BenchmarkDefinition:
+async def create_benchmark(benchmark: BenchmarkCreate, session: SessionDep) -> BenchmarkDefinition:
     """Create a new benchmark definition."""
     # Reject empty/malformed/invalid definitions up front with an actionable
     # message instead of storing data that would later produce misleading runs.
+    # The request model already rejected a blank name (see BenchmarkCreate).
     try:
         validate_definition(benchmark.definition)
     except InvalidBenchmarkDefinition as exc:
