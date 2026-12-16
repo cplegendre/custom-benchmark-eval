@@ -90,6 +90,19 @@ class BenchmarkCreate(BenchmarkDefinition):
         return value
 
 
+class BenchmarkListItem(BenchmarkDefinition):
+    """A saved benchmark as returned by the listing, including its identity.
+
+    ``id`` is the immutable database identity that runs and leaderboard rows are
+    attributed to. The list endpoint carries it so the UI can show which saved
+    benchmark a result belongs to, and so same-named-but-different benchmarks
+    stay distinguishable. It is additive: create/response payloads and stored
+    definitions are unchanged.
+    """
+
+    id: int
+
+
 class EvalRunRequest(BaseModel):
     """Request to submit an eval run against an on-cluster model."""
 

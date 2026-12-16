@@ -17,6 +17,10 @@ RUN pnpm install --frozen-lockfile
 
 # Build the production bundle.
 COPY --chown=1001:0 packages/ui ./packages/ui
+# The UI imports examples/*.json (single source of truth shared with the docs
+# and the API contract tests), so the files must exist at the workspace-relative
+# path during type-checking and bundling.
+COPY --chown=1001:0 examples ./examples
 RUN pnpm -C packages/ui build
 
 # ---- Runtime stage ---------------------------------------------------------

@@ -8,6 +8,15 @@ export interface Benchmark {
   definition: BenchmarkDefinition;
 }
 
+/**
+ * A saved benchmark as returned by `GET /benchmarks`. `id` is the immutable
+ * database identity that runs and leaderboard rows are attributed to; it is
+ * additive and absent from create responses.
+ */
+export interface SavedBenchmark extends Benchmark {
+  id: number;
+}
+
 export type RunStatus = 'pending' | 'running' | 'succeeded' | 'failed';
 
 export interface Metrics {

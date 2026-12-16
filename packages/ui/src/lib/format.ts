@@ -78,6 +78,16 @@ export function formatCost(cost: number | null | undefined): string {
 const EXPLICIT_ZONE = /([zZ]|[+-]\d{2}:?\d{2})$/;
 
 /**
+ * A benchmark name safe to show. Saved rows written before names were validated
+ * can be blank; they are still readable, so label them instead of rendering an
+ * empty button or heading.
+ */
+export function displayBenchmarkName(name: string | null | undefined): string {
+  const trimmed = (name ?? '').trim();
+  return trimmed === '' ? '(unnamed benchmark)' : trimmed;
+}
+
+/**
  * Human-readable "when" for a leaderboard row.
  *
  * The API may serialize offset-less ("naive") timestamps that are, in fact,

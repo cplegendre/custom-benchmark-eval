@@ -99,15 +99,11 @@ def test_supported_keys_and_defaults_remain_valid() -> None:
     assert validate_definition({"cases": [{"prompt": "p", "expected": "x"}], "scoring": "exact"}).scoring == "exact"
 
 
-def test_example_definition_file_remains_compatible() -> None:
-    import json
-    import pathlib
-
-    example = pathlib.Path(__file__).resolve().parents[3] / "examples" / "dummy-benchmark.json"
-    payload = json.loads(example.read_text())
-    spec = validate_definition(payload["definition"])
-    assert spec.scoring == "contains"
-    assert len(spec.cases) == 3
+# The former "shipped example file remains compatible" test referenced the single
+# generic `examples/dummy-benchmark.json`. That file was replaced by the three
+# example benchmarks, and `tests/test_examples.py` now validates every shipped
+# example against this contract (and through the real POST endpoint), so the
+# narrower check is gone rather than duplicated.
 
 
 @pytest.mark.parametrize("value", [True, False])

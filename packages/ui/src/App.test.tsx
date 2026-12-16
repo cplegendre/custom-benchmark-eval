@@ -23,10 +23,44 @@ function response(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
+type Stub = () => Response | Promise<Response>;
+
 let fetchMock: ReturnType<typeof vi.fn>;
+// Data the fake backend answers GETs with. The app reads the saved benchmark
+// list on mount, so GETs are routed by URL instead of consuming a response
+// queue; only POSTs (create / run) consume queued responses.
+let savedBenchmarks: unknown[];
+let leaderboardRows: unknown[];
+let leaderboardFailure: Error | null;
+// Queued POST responses, one per request the customer triggers.
+let postResponses: Stub[];
 
 beforeEach(() => {
-  fetchMock = vi.fn().mockResolvedValue(response([]));
+  savedBenchmarks = [];
+  leaderboardRows = [];
+  leaderboardFailure = null;
+  postResponses = [];
+  fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST') {
+      const next = postResponses.shift();
+      if (!next) {
+        throw new Error(`Unexpected POST ${url}`);
+      }
+      return next();
+    }
+    if (url === '/api/benchmarks') {
+      return response(savedBenchmarks);
+    }
+    if (url === '/api/leaderboard') {
+      if (leaderboardFailure) {
+        throw leaderboardFailure;
+      }
+      return response(leaderboardRows);
+    }
+    throw new Error(`Unexpected GET ${url}`);
+  });
   vi.stubGlobal('fetch', fetchMock);
 });
 
@@ -35,12 +69,31 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+/** Queue one response for the next POST (create benchmark or run). */
+function queuePost(stub: Stub) {
+  postResponses.push(stub);
+}
+
+function queuePostResponse(body: unknown, status = 200) {
+  queuePost(() => response(body, status));
+}
+
+function postedRequests(): Array<{ url: string; init: RequestInit }> {
+  return fetchMock.mock.calls
+    .filter(
+      ([, init]) =>
+        ((init as RequestInit | undefined)?.method ?? 'GET').toUpperCase() === 'POST',
+    )
+    .map(([input, init]) => ({ url: String(input), init: (init ?? {}) as RequestInit }));
+}
+
+/** The request the customer's last action sent (background GETs are ignored). */
 function lastRequest(): { url: string; init: RequestInit } {
-  const call = fetchMock.mock.calls.at(-1);
-  if (!call) {
-    throw new Error('expected at least one fetch call');
+  const request = postedRequests().at(-1);
+  if (!request) {
+    throw new Error('expected at least one POST request');
   }
-  return { url: String(call[0]), init: (call[1] ?? {}) as RequestInit };
+  return request;
 }
 
 function tableBody(): HTMLElement {
@@ -104,7 +157,7 @@ describe('Guided benchmark authoring', () => {
   });
 
   it('creates a valid benchmark through the form and posts a normalized definition', async () => {
-    fetchMock.mockResolvedValueOnce(response({ name: 'Arithmetic', definition: {} }, 201));
+    queuePostResponse({ name: 'Arithmetic', definition: {} }, 201);
     renderApp();
     fillName('  Arithmetic  ');
     fillCase(0, '2+2=?', '4');
@@ -163,7 +216,7 @@ describe('Guided benchmark authoring', () => {
     clickCreate();
 
     expect(screen.getByText(/add at least one evaluation case/i)).toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(postedRequests()).toHaveLength(0);
   });
 
   it('validates a blank prompt', () => {
@@ -172,7 +225,7 @@ describe('Guided benchmark authoring', () => {
     fireEvent.change(screen.getAllByLabelText('Expected answer')[0], { target: { value: '4' } });
     clickCreate();
     expect(screen.getByText(/enter a question or instruction/i)).toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(postedRequests()).toHaveLength(0);
   });
 
   it('validates a blank expected answer', () => {
@@ -183,11 +236,11 @@ describe('Guided benchmark authoring', () => {
     });
     clickCreate();
     expect(screen.getByText(/enter the expected answer/i)).toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(postedRequests()).toHaveLength(0);
   });
 
   it('selects the exact scoring method and explains the example', async () => {
-    fetchMock.mockResolvedValueOnce(response({ name: 'Exact bench', definition: {} }, 201));
+    queuePostResponse({ name: 'Exact bench', definition: {} }, 201);
     renderApp();
     fillName('Exact bench');
     fillCase(0, '2+2=?', '4');
@@ -215,15 +268,16 @@ describe('Guided benchmark authoring', () => {
     fireEvent.change(cost, { target: { value: '-1' } });
     clickCreate();
     expect(screen.getByText(/price cannot be negative/i)).toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(postedRequests()).toHaveLength(0);
   });
 
   it('shows a submission-in-progress state and disables the button', async () => {
     let resolveFetch: (value: Response) => void = () => {};
-    fetchMock.mockReturnValueOnce(
-      new Promise<Response>((resolve) => {
-        resolveFetch = resolve;
-      }),
+    queuePost(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
     );
     renderApp();
     fillName('Slow');
@@ -237,11 +291,9 @@ describe('Guided benchmark authoring', () => {
   });
 
   it('surfaces backend validation errors in plain language', async () => {
-    fetchMock.mockResolvedValueOnce(
-      response(
-        { detail: "Invalid benchmark definition: cases.0.prompt: ValueError, 'prompt' must be a non-empty string" },
-        422,
-      ),
+    queuePostResponse(
+      { detail: "Invalid benchmark definition: cases.0.prompt: ValueError, 'prompt' must be a non-empty string" },
+      422,
     );
     renderApp();
     fillName('Server rejects');
@@ -251,9 +303,7 @@ describe('Guided benchmark authoring', () => {
   });
 
   it('never leaks raw server-error details to the customer', async () => {
-    fetchMock.mockResolvedValueOnce(
-      response({ detail: 'Traceback SUPER_SECRET db://user:pass@host' }, 500),
-    );
+    queuePostResponse({ detail: 'Traceback SUPER_SECRET db://user:pass@host' }, 500);
     renderApp();
     fillName('Boom');
     fillCase();
@@ -315,9 +365,8 @@ describe('Advanced JSON editing', () => {
 });
 
 async function createBenchmarkThenRun(runResponse: unknown) {
-  fetchMock
-    .mockResolvedValueOnce(response({ name: 'Arithmetic', definition: {} }, 201))
-    .mockResolvedValueOnce(response(runResponse));
+  queuePostResponse({ name: 'Arithmetic', definition: {} }, 201);
+  queuePostResponse(runResponse);
   renderApp();
   fillName('Arithmetic');
   fillCase(0, '2+2=?', '4');
@@ -430,7 +479,7 @@ const LEADERBOARD_ROWS = [
 ];
 
 async function openLeaderboard(rows: unknown) {
-  fetchMock.mockResolvedValue(response(rows));
+  leaderboardRows = rows as unknown[];
   renderApp();
   fireEvent.click(screen.getByRole('button', { name: /^leaderboard$/i }));
   await screen.findByRole('table');
@@ -501,7 +550,7 @@ describe('Leaderboard identity and comparison', () => {
   });
 
   it('shows a friendly message when the leaderboard cannot be loaded', async () => {
-    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    leaderboardFailure = new TypeError('Failed to fetch');
     renderApp();
     fireEvent.click(screen.getByRole('button', { name: /^leaderboard$/i }));
     expect(
@@ -513,7 +562,7 @@ describe('Leaderboard identity and comparison', () => {
 
 describe('Saved benchmark vs unsaved definition', () => {
   it('invalidates the runnable selection when the definition changes after creation', async () => {
-    fetchMock.mockResolvedValueOnce(response({ name: 'Arithmetic', definition: {} }, 201));
+    queuePostResponse({ name: 'Arithmetic', definition: {} }, 201);
     renderApp();
     fillName('Arithmetic');
     fillCase(0, '2+2=?', '4');
@@ -530,7 +579,7 @@ describe('Saved benchmark vs unsaved definition', () => {
   });
 
   it('does not invalidate a saved benchmark on a representation-only mode switch', async () => {
-    fetchMock.mockResolvedValueOnce(response({ name: 'Arithmetic', definition: {} }, 201));
+    queuePostResponse({ name: 'Arithmetic', definition: {} }, 201);
     renderApp();
     fillName('Arithmetic');
     fillCase(0, '2+2=?', '4');
@@ -560,8 +609,9 @@ describe('Saved benchmark vs unsaved definition', () => {
 
 describe('Validation error humanization', () => {
   it('maps array-shaped FastAPI missing-field errors to a plain sentence', async () => {
-    fetchMock.mockResolvedValueOnce(
-      response({ detail: [{ loc: ['body', 'name'], msg: 'Field required', type: 'missing' }] }, 422),
+    queuePostResponse(
+      { detail: [{ loc: ['body', 'name'], msg: 'Field required', type: 'missing' }] },
+      422,
     );
     renderApp();
     fillName('Dup');
@@ -571,19 +621,17 @@ describe('Validation error humanization', () => {
   });
 
   it('preserves the case number in array-shaped definition errors', async () => {
-    fetchMock.mockResolvedValueOnce(
-      response(
-        {
-          detail: [
-            {
-              loc: ['body', 'definition', 'cases', 0, 'expected'],
-              msg: "Value error, 'expected' must be a non-empty string",
-              type: 'value_error',
-            },
-          ],
-        },
-        422,
-      ),
+    queuePostResponse(
+      {
+        detail: [
+          {
+            loc: ['body', 'definition', 'cases', 0, 'expected'],
+            msg: "Value error, 'expected' must be a non-empty string",
+            type: 'value_error',
+          },
+        ],
+      },
+      422,
     );
     renderApp();
     fillName('Bad');
@@ -617,7 +665,7 @@ describe('Advanced JSON state consistency', () => {
   });
 
   it('clears stale advanced-JSON errors when the content is corrected', () => {
-    fetchMock.mockResolvedValueOnce(response({ name: 'X', definition: {} }, 201));
+    queuePostResponse({ name: 'X', definition: {} }, 201);
     renderApp();
     fireEvent.click(screen.getByRole('button', { name: /advanced: edit as json/i }));
     const jsonArea = screen.getByLabelText(/benchmark definition \(json\)/i);

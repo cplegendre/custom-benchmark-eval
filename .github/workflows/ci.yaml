@@ -103,6 +103,55 @@ jobs:
       - name: Run API unit tests
         run: uv run pytest packages/api
 
+  # Real PostgreSQL coverage for the schema-aware integration suite. The suite
+  # skips itself when INTEGRATION_DATABASE_URL is absent, so this job provides a
+  # throwaway service database and then fails if anything was skipped: a skip here
+  # would silently remove the only real-database coverage in CI.
+  integration-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: custom_benchmark_eval_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Synthetic credentials for a disposable database only.
+      INTEGRATION_DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/custom_benchmark_eval_test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+      - name: Install uv
+        uses: astral-sh/setup-uv@f0ec1fc3b38f5e7cd731bb6ce540c5af426746bb # v6.1.0
+        with:
+          python-version: "3.12"
+      - name: Sync dependencies
+        run: uv sync --all-packages --locked
+      - name: Run PostgreSQL integration tests
+        run: uv run pytest tests/integration -q --junitxml=integration-report.xml
+      - name: Reject unexpected integration-test skips
+        if: always()
+        run: |
+          uv run python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse("integration-report.xml").getroot()
+          skipped = [case.get("name", "?") for case in report.iter("testcase") if case.find("skipped") is not None]
+          if skipped:
+              print(f"::error::{len(skipped)} integration test(s) were skipped unexpectedly: {', '.join(skipped)}")
+              sys.exit(1)
+          print("No integration tests were skipped.")
+          PY
+
   unit-tests-ui:
     runs-on: ubuntu-latest
     steps:

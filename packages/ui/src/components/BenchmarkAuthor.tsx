@@ -5,6 +5,7 @@ import {
   ApiError,
   type Benchmark,
   type EvalRunStatus,
+  type SavedBenchmark,
 } from '../api/client';
 import type {
   BenchmarkCaseInput,
@@ -22,8 +23,12 @@ import {
   validateDefinitionObject,
   validateFormInput,
 } from '../lib/validation';
+import { displayBenchmarkName } from '../lib/format';
+import type { ExampleBenchmark } from '../lib/examples';
 import CaseEditor from './CaseEditor';
+import ExamplePicker from './ExamplePicker';
 import ResultsPanel from './ResultsPanel';
+import SavedBenchmarkPicker from './SavedBenchmarkPicker';
 
 const DEFAULT_MODEL = 'granite-3.1-8b-instruct';
 
@@ -52,23 +57,126 @@ function definitionErrorMessages(errors: DefinitionErrors): string[] {
 }
 
 /**
- * Build a comparable snapshot of "the benchmark the customer believes is saved"
- * (name, description and the normalized definition). Two snapshots are equal
- * only when the meaning is identical, so a representation-only form<->JSON
- * transition does not count as a change.
+ * Build a comparable snapshot of a benchmark. Two snapshots are equal only when
+ * the meaning is identical, so a representation-only form<->JSON transition does
+ * not count as a change.
  */
-function buildSnapshot(name: string, description: string, definition: NormalizedDefinition): string {
+function snapshotOfForm(fields: {
+  name: string;
+  description: string;
+  cases: { prompt: string; expected: string }[];
+  scoring: ScoringMethod;
+  cost: number | string;
+}): string {
   return JSON.stringify({
-    name: name.trim(),
-    description: description.trim(),
-    cases: definition.cases.map((evaluationCase) => ({
+    name: fields.name.trim(),
+    description: fields.description.trim(),
+    cases: fields.cases.map((evaluationCase) => ({
       prompt: evaluationCase.prompt,
       expected: evaluationCase.expected,
     })),
-    scoring: definition.scoring,
-    cost_per_1k_tokens: definition.cost_per_1k_tokens,
+    scoring: fields.scoring,
+    cost_per_1k_tokens: fields.cost,
   });
 }
+
+/**
+ * Snapshot of "the benchmark the customer believes is saved" (name, description
+ * and the normalized definition).
+ */
+function buildSnapshot(name: string, description: string, definition: NormalizedDefinition): string {
+  return snapshotOfForm({
+    name,
+    description,
+    cases: definition.cases,
+    scoring: definition.scoring,
+    cost: definition.cost_per_1k_tokens,
+  });
+}
+
+/** Snapshot of the pristine "start from scratch" form. */
+function blankFormSnapshot(): string {
+  return snapshotOfForm({
+    name: '',
+    description: '',
+    cases: [{ prompt: '', expected: '' }],
+    scoring: 'contains',
+    cost: 0,
+  });
+}
+
+function snapshotFromGuidedForm(
+  name: string,
+  description: string,
+  cases: BenchmarkCaseInput[],
+  scoring: ScoringMethod,
+  costText: string,
+): string {
+  const price = parsePrice(costText);
+  return snapshotOfForm({
+    name,
+    description,
+    cases,
+    scoring,
+    cost: typeof price === 'number' ? price : `invalid:${costText}`,
+  });
+}
+
+function snapshotFromJsonText(name: string, description: string, jsonText: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return JSON.stringify({ raw: jsonText });
+  }
+  const record =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  const rawCases = record && Array.isArray(record.cases) ? record.cases : [];
+  const normalizedCases = rawCases.map((rawCase) => {
+    if (rawCase && typeof rawCase === 'object' && !Array.isArray(rawCase)) {
+      const caseRecord = rawCase as Record<string, unknown>;
+      return {
+        prompt: typeof caseRecord.prompt === 'string' ? caseRecord.prompt : '',
+        expected: typeof caseRecord.expected === 'string' ? caseRecord.expected : '',
+      };
+    }
+    return { prompt: '', expected: '' };
+  });
+  const scoringValue = (
+    record && (record.scoring === 'exact' || record.scoring === 'contains') ? record.scoring : 'contains'
+  ) as ScoringMethod;
+  let costValue: number | string = 0;
+  if (record && record.cost_per_1k_tokens !== undefined) {
+    costValue =
+      typeof record.cost_per_1k_tokens === 'number' && Number.isFinite(record.cost_per_1k_tokens)
+        ? record.cost_per_1k_tokens
+        : `invalid:${String(record.cost_per_1k_tokens)}`;
+  }
+  return snapshotOfForm({
+    name,
+    description,
+    cases: normalizedCases,
+    scoring: scoringValue,
+    cost: costValue,
+  });
+}
+
+/** Name for a customized copy, chosen so it does not silently replace the original. */
+function copyName(name: string): string {
+  const trimmed = name.trim();
+  return trimmed === '' ? 'Untitled benchmark copy' : `${trimmed} (copy)`;
+}
+
+/**
+ * What the customer asked to load into the editor, plus a phrase for the
+ * "this would discard your changes" confirmation.
+ */
+type LoadRequest =
+  | { kind: 'example'; example: ExampleBenchmark; label: string }
+  | { kind: 'saved'; benchmark: SavedBenchmark; asCopy: boolean; label: string }
+  | { kind: 'scratch'; label: string };
 
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   const next: Record<string, T> = {};
@@ -97,6 +205,14 @@ export default function BenchmarkAuthor() {
   const [createdBenchmark, setCreatedBenchmark] = useState<Benchmark | null>(null);
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [modeNotice, setModeNotice] = useState<string | null>(null);
+  /**
+   * Snapshot of the form as the customer last received it (blank, an example or
+   * a saved benchmark). Comparing the current form against it is how loading
+   * something new avoids silently discarding typed changes.
+   */
+  const [formBaseline, setFormBaseline] = useState<string>(() => blankFormSnapshot());
+  const [pendingLoad, setPendingLoad] = useState<LoadRequest | null>(null);
+  const [loadNotice, setLoadNotice] = useState<string | null>(null);
   const runHeadingRef = useRef<HTMLHeadingElement>(null);
   const justCreatedRef = useRef(false);
 
@@ -254,16 +370,30 @@ export default function BenchmarkAuthor() {
         definition,
       };
       const created = await apiPost<Benchmark>('/benchmarks', body);
+      const snapshot = buildSnapshot(name, description, definition);
       setCreatedBenchmark(created);
-      setSavedSnapshot(buildSnapshot(name, description, definition));
+      setSavedSnapshot(snapshot);
+      // The form now matches what was saved; later edits are what make the saved
+      // benchmark stale (and hide the run panel).
+      setFormBaseline(snapshot);
+      setLoadNotice(null);
+      // A result from an earlier run belongs to a different benchmark: never show
+      // it under the benchmark that was just created.
+      runMutation.reset();
       justCreatedRef.current = true;
       setSubmitState('success');
+      // The saved list is a live view of the database.
+      void queryClient.invalidateQueries({ queryKey: ['benchmarks'] });
     } catch (error) {
       const message =
         error instanceof ApiError
           ? error.message
           : 'Could not create the benchmark. Please check your connection and try again.';
-      setSubmitMessage(message);
+      setSubmitMessage(
+        error instanceof ApiError && error.status === 409
+          ? `${message} Choose a different name to save your own copy.`
+          : message,
+      );
       setSubmitState('error');
     }
   }
@@ -284,58 +414,205 @@ export default function BenchmarkAuthor() {
     runMutation.mutate(createdBenchmark.name);
   }
 
-  function currentSnapshot(): string {
-    if (mode === 'guided') {
-      const price = parsePrice(costText);
-      return JSON.stringify({
-        name: name.trim(),
-        description: description.trim(),
-        cases: cases.map((evaluationCase) => ({
-          prompt: evaluationCase.prompt,
-          expected: evaluationCase.expected,
-        })),
-        scoring,
-        cost_per_1k_tokens: typeof price === 'number' ? price : `invalid:${costText}`,
-      });
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(jsonText);
-    } catch {
-      return JSON.stringify({ raw: jsonText });
-    }
-    const record =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    const rawCases = record && Array.isArray(record.cases) ? record.cases : [];
-    const normalizedCases = rawCases.map((rawCase) => {
-      if (rawCase && typeof rawCase === 'object' && !Array.isArray(rawCase)) {
-        const caseRecord = rawCase as Record<string, unknown>;
-        return {
-          prompt: typeof caseRecord.prompt === 'string' ? caseRecord.prompt : '',
-          expected: typeof caseRecord.expected === 'string' ? caseRecord.expected : '',
-        };
+  /**
+   * Drop the "this benchmark is saved and runnable" state. Every load path calls
+   * this, so loading an example or another saved benchmark can never evaluate a
+   * previously selected benchmark by mistake, and no earlier run result is shown
+   * under a benchmark it does not belong to.
+   */
+  function resetRunIdentity() {
+    setCreatedBenchmark(null);
+    setSavedSnapshot(null);
+    runMutation.reset();
+  }
+
+  /** Fill the guided form from a structurally valid definition. */
+  function applyGuidedDefinition(definition: NormalizedDefinition): BenchmarkCaseInput[] {
+    const nextCases = definition.cases.map((evaluationCase) =>
+      makeCase(evaluationCase.prompt, evaluationCase.expected),
+    );
+    setCases(nextCases);
+    setScoring(definition.scoring);
+    setCostText(String(definition.cost_per_1k_tokens));
+    return nextCases;
+  }
+
+  /** Definition errors are keyed by case index; the guided form keys cases by id. */
+  function remapCaseErrors(errors: DefinitionErrors, nextCases: BenchmarkCaseInput[]): DefinitionErrors {
+    const caseErrors: Record<string, CaseFieldErrors> = {};
+    for (const [index, fieldErrors] of Object.entries(errors.caseErrors)) {
+      const evaluationCase = nextCases[Number(index)];
+      if (evaluationCase) {
+        caseErrors[evaluationCase.id] = fieldErrors;
       }
-      return { prompt: '', expected: '' };
-    });
-    const scoringValue = (
-      record && (record.scoring === 'exact' || record.scoring === 'contains') ? record.scoring : 'contains'
-    ) as ScoringMethod;
-    let costValue: number | string = 0;
-    if (record && record.cost_per_1k_tokens !== undefined) {
-      costValue =
-        typeof record.cost_per_1k_tokens === 'number' && Number.isFinite(record.cost_per_1k_tokens)
-          ? record.cost_per_1k_tokens
-          : `invalid:${String(record.cost_per_1k_tokens)}`;
     }
-    return JSON.stringify({
-      name: name.trim(),
-      description: description.trim(),
-      cases: normalizedCases,
-      scoring: scoringValue,
-      cost_per_1k_tokens: costValue,
+    return { ...errors, caseErrors };
+  }
+
+  function clearSubmitState() {
+    setSubmitMessage(null);
+    setSubmitState('idle');
+    setModeNotice(null);
+  }
+
+  /** Load a shipped example. Nothing is saved, and nothing is evaluated. */
+  function loadExample(example: ExampleBenchmark) {
+    clearSubmitState();
+    resetRunIdentity();
+    setName(example.name);
+    setDescription(example.description);
+
+    const parsed = parseDefinitionForForm(example.definition);
+    if (!parsed.definition) {
+      // The shipped examples are covered by the API contract test. If one is ever
+      // broken, fall back to the JSON editor rather than loading a partial form.
+      const text = JSON.stringify(example.definition, null, 2);
+      setJsonText(text);
+      setMode('advanced');
+      setErrors({
+        ...emptyErrors(),
+        json: parsed.error ?? 'This example cannot be shown in the guided form.',
+      });
+      setFormBaseline(snapshotFromJsonText(example.name, example.description, text));
+      setLoadNotice(
+        `Opened the example \u201c${example.name}\u201d in the JSON editor, because the guided form cannot represent it.`,
+      );
+      return;
+    }
+
+    const nextCases = applyGuidedDefinition(parsed.definition);
+    setMode('guided');
+    setErrors(emptyErrors());
+    setFormBaseline(
+      snapshotFromGuidedForm(
+        example.name,
+        example.description,
+        nextCases,
+        parsed.definition.scoring,
+        String(parsed.definition.cost_per_1k_tokens),
+      ),
+    );
+    setLoadNotice(
+      `Loaded the example \u201c${example.name}\u201d. Change any question or expected answer, then create your own benchmark \u2014 nothing has been saved or evaluated yet.`,
+    );
+  }
+
+  /**
+   * Load a saved benchmark: either runnable as-is (evaluating the persisted
+   * definition) or as a new, unsaved copy with a distinct name.
+   */
+  function loadSaved(benchmark: SavedBenchmark, asCopy: boolean) {
+    clearSubmitState();
+    resetRunIdentity();
+
+    const label = displayBenchmarkName(benchmark.name);
+    const name = asCopy ? copyName(benchmark.name) : benchmark.name;
+    const description = benchmark.description ?? '';
+    setName(name);
+    setDescription(description);
+
+    const checked = validateDefinitionObject(benchmark.definition);
+    if (checked.definition) {
+      applyGuidedDefinition(checked.definition);
+      setMode('guided');
+      setErrors(emptyErrors());
+      const snapshot = buildSnapshot(name, description, checked.definition);
+      setFormBaseline(snapshot);
+      if (asCopy) {
+        setLoadNotice(
+          `Copied \u201c${label}\u201d into the editor as \u201c${name}\u201d. Edit it and create it to save the copy; the original stays unchanged.`,
+        );
+      } else {
+        // Unchanged and saved: runnable. Editing any field flips the existing
+        // "saved definition still applies" notice on and hides the run panel.
+        setCreatedBenchmark(benchmark);
+        setSavedSnapshot(snapshot);
+        setLoadNotice(
+          `Loaded the saved benchmark \u201c${label}\u201d. You can evaluate it again, or edit it to make a new copy.`,
+        );
+      }
+      return;
+    }
+
+    const structural = parseDefinitionForForm(benchmark.definition);
+    if (structural.definition) {
+      const nextCases = applyGuidedDefinition(structural.definition);
+      setMode('guided');
+      setErrors(remapCaseErrors(checked.errors, nextCases));
+      setFormBaseline(
+        snapshotFromGuidedForm(
+          name,
+          description,
+          nextCases,
+          structural.definition.scoring,
+          String(structural.definition.cost_per_1k_tokens),
+        ),
+      );
+      setLoadNotice(
+        `\u201c${label}\u201d was saved under older or different rules and is not valid now, so it cannot be evaluated. The problem is shown below: correct it, then create a corrected copy with a new name.`,
+      );
+      return;
+    }
+
+    const text = JSON.stringify(benchmark.definition, null, 2);
+    setJsonText(text);
+    setMode('advanced');
+    setErrors({
+      ...emptyErrors(),
+      json: structural.error ?? 'The guided form cannot represent this saved definition.',
     });
+    setFormBaseline(snapshotFromJsonText(name, description, text));
+    setLoadNotice(
+      `\u201c${label}\u201d cannot be shown in the guided form, so it is open in the JSON editor. It cannot be evaluated as it is: correct the definition, then create a corrected copy with a new name.`,
+    );
+  }
+
+  /** Return the editor to an empty benchmark. */
+  function loadScratch() {
+    clearSubmitState();
+    resetRunIdentity();
+    setMode('guided');
+    setName('');
+    setDescription('');
+    setCases([makeCase()]);
+    setScoring('contains');
+    setCostText('0');
+    setJsonText('');
+    setErrors(emptyErrors());
+    setLoadNotice(null);
+    setFormBaseline(blankFormSnapshot());
+  }
+
+  function applyLoad(request: LoadRequest) {
+    switch (request.kind) {
+      case 'example':
+        loadExample(request.example);
+        break;
+      case 'saved':
+        loadSaved(request.benchmark, request.asCopy);
+        break;
+      case 'scratch':
+        loadScratch();
+        break;
+    }
+  }
+
+  /**
+   * Load only when it cannot discard work: if the form differs from the content
+   * the customer last received, ask first (see the inline confirmation below).
+   */
+  function requestLoad(request: LoadRequest) {
+    if (currentSnapshot() === formBaseline) {
+      applyLoad(request);
+      return;
+    }
+    setPendingLoad(request);
+  }
+
+  function currentSnapshot(): string {
+    return mode === 'guided'
+      ? snapshotFromGuidedForm(name, description, cases, scoring, costText)
+      : snapshotFromJsonText(name, description, jsonText);
   }
 
   // The saved benchmark is "stale" once the visible definition diverges from the
@@ -359,6 +636,64 @@ export default function BenchmarkAuthor() {
         A benchmark is a set of questions with expected answers. You choose how answers are scored,
         then evaluate a model and compare results.
       </p>
+
+      <ExamplePicker
+        onSelect={(example) =>
+          requestLoad({ kind: 'example', example, label: `the example \u201c${example.name}\u201d` })
+        }
+        onStartFromScratch={() => requestLoad({ kind: 'scratch', label: 'a blank benchmark' })}
+      />
+
+      <SavedBenchmarkPicker
+        onLoad={(benchmark) =>
+          requestLoad({
+            kind: 'saved',
+            benchmark,
+            asCopy: false,
+            label: `the saved benchmark \u201c${displayBenchmarkName(benchmark.name)}\u201d`,
+          })
+        }
+        onCustomizeCopy={(benchmark) =>
+          requestLoad({
+            kind: 'saved',
+            benchmark,
+            asCopy: true,
+            label: `a copy of \u201c${displayBenchmarkName(benchmark.name)}\u201d`,
+          })
+        }
+      />
+
+      {pendingLoad && (
+        <div className="confirm-load" role="alert">
+          <p>
+            Opening {pendingLoad.label} will replace the changes you have not saved yet.
+          </p>
+          <div className="confirm-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => {
+                const request = pendingLoad;
+                setPendingLoad(null);
+                applyLoad(request);
+              }}
+            >
+              Replace my changes
+            </button>
+            <button type="button" className="button" onClick={() => setPendingLoad(null)}>
+              Keep my changes
+            </button>
+          </div>
+        </div>
+      )}
+
+      {loadNotice && (
+        <p className="load-notice" role="status">
+          {loadNotice}
+        </p>
+      )}
+
+      <h3>Your benchmark</h3>
 
       <form onSubmit={handleCreate} noValidate>
         <div className="field">

@@ -1,8 +1,10 @@
 """Eval run endpoints.
 
-Submitting a run executes the benchmark against the model inline and persists
-the metrics. On-cluster, the same evaluation logic (eval_runner) is intended to
-run inside a Kubernetes Job; see k8s_jobs.create_eval_job.
+Submitting a run executes the benchmark against the model inline, inside the API
+process, and persists the metrics. There is no Kubernetes Job execution in this
+MVP: ``k8s_jobs.create_eval_job`` is a documented placeholder that raises
+``NotImplementedError``, so one HTTP request carries the whole evaluation and a
+long benchmark is a long request.
 """
 
 import logging
