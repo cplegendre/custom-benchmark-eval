@@ -3,6 +3,7 @@
 import pytest
 from custom_benchmark_eval_db.models import Benchmark
 from httpx import AsyncClient
+from sqlalchemy import select
 
 DUMMY = {
     "name": "math",
@@ -19,6 +20,26 @@ async def test_create_and_list_benchmark(client: AsyncClient) -> None:
     listing = await client.get("/api/benchmarks")
     assert listing.status_code == 200
     assert "math" in [b["name"] for b in listing.json()]
+
+
+@pytest.mark.asyncio
+async def test_listing_exposes_the_benchmark_identity(client: AsyncClient, session_factory) -> None:
+    """The listing carries the immutable id the UI needs to reference a saved benchmark.
+
+    Creation responses stay unchanged (no id): the listing is the only consumer.
+    """
+    created = await client.post("/api/benchmarks", json=DUMMY)
+    assert created.status_code == 201
+    assert "id" not in created.json()
+
+    listing = await client.get("/api/benchmarks")
+    assert listing.status_code == 200
+    [item] = listing.json()
+    assert isinstance(item["id"], int)
+
+    async with session_factory() as session:
+        stored = (await session.execute(select(Benchmark).where(Benchmark.name == "math"))).scalars().one()
+    assert item["id"] == stored.id
 
 
 @pytest.mark.asyncio

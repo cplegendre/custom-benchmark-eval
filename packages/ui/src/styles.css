@@ -332,6 +332,89 @@ fieldset {
   content: '✓ ';
 }
 
+/* Onboarding: examples and saved benchmarks */
+
+.onboarding {
+  margin: 0 0 1.5rem;
+}
+
+.onboarding h3 {
+  margin: 0 0 0.25rem;
+}
+
+.picker-list {
+  list-style: none;
+  margin: 0.75rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.picker-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.picker-card-text {
+  flex: 1 1 16rem;
+}
+
+.picker-card h4 {
+  margin: 0 0 0.25rem;
+  font-size: 1rem;
+}
+
+.picker-card p {
+  margin: 0 0 0.35rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  max-width: 64ch;
+}
+
+.picker-card .picker-meta {
+  font-size: 0.85rem;
+}
+
+.picker-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.confirm-load {
+  margin: 0.75rem 0;
+  padding: 0.75rem 0.9rem;
+  background: var(--note-bg);
+  border-left: 4px solid var(--note-border);
+  border-radius: var(--radius);
+}
+
+.confirm-load p {
+  margin: 0 0 0.6rem;
+}
+
+.confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.load-notice {
+  margin: 0.75rem 0;
+  padding: 0.6rem 0.8rem;
+  background: var(--note-bg);
+  border-left: 4px solid var(--note-border);
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+}
+
 /* Results */
 
 .run-section,

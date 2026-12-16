@@ -7,17 +7,22 @@ from sqlalchemy import select
 from custom_benchmark_eval_api.benchmark_spec import validate_definition
 from custom_benchmark_eval_api.db_session import SessionDep
 from custom_benchmark_eval_api.errors import InvalidBenchmarkDefinition
-from custom_benchmark_eval_api.schemas import BenchmarkCreate, BenchmarkDefinition
+from custom_benchmark_eval_api.schemas import BenchmarkCreate, BenchmarkDefinition, BenchmarkListItem
 
 router = APIRouter(prefix="/benchmarks", tags=["benchmarks"])
 
 
-@router.get("", response_model=list[BenchmarkDefinition])
-async def list_benchmarks(session: SessionDep) -> list[BenchmarkDefinition]:
-    """List authored benchmark definitions."""
+@router.get("", response_model=list[BenchmarkListItem])
+async def list_benchmarks(session: SessionDep) -> list[BenchmarkListItem]:
+    """List saved benchmark definitions, including their immutable identity."""
     result = await session.execute(select(Benchmark).order_by(Benchmark.name))
     return [
-        BenchmarkDefinition(name=row.name, description=row.description, definition=row.definition)
+        BenchmarkListItem(
+            id=row.id,
+            name=row.name,
+            description=row.description,
+            definition=row.definition,
+        )
         for row in result.scalars()
     ]
 
